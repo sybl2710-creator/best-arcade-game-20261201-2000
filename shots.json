@@ -1,6 +1,18 @@
 [
-  { "name": "1-title.jpg", "query": "?shot=start&seed=1" },
-  { "name": "2-wave1.jpg", "query": "?shot=wave1&seed=1" },
-  { "name": "3-wave4.jpg", "query": "?shot=wave4&seed=1" },
-  { "name": "4-gameover.jpg", "query": "?shot=end&seed=1" }
+  {
+    "file-name": "1-title.jpg",
+    "query": "?scene=start&seed=1"
+  },
+  {
+    "file-name": "2-wave1.jpg",
+    "query": "?scene=wave1&seed=1"
+  },
+  {
+    "file-name": "3-wave4.jpg",
+    "query": "?scene=wave4&seed=1"
+  },
+  {
+    "file-name": "4-gameover.jpg",
+    "query": "?scene=end&seed=1"
+  }
 ]

@@ -1,450 +1,541 @@
 import { CONFIG } from './config.js';
-import { SeededRandom } from './random.js';
-import { AudioFX } from './audio.js';
+import { createRNG, randomInt, randomChoice, randomChance } from './random.js';
 
-export class World {
-  constructor(seed = 1) {
-    this.rng = new SeededRandom(seed);
-    this.score = 0;
-    this.highScore = 25000;
-    this.lives = CONFIG.MAX_LIVES;
-    this.wave = 1;
-    this.wavesCleared = 0;
-    this.state = 'TITLE'; // TITLE, WAVE_INTRO, PLAYING, PAUSED, GAMEOVER
-    this.stateTimer = 0;
+export function createWorld(seed = 42) {
+  const rng = createRNG(seed);
+  return {
+    seed,
+    rng,
+    phase: 'title', // 'title', 'wave_banner', 'playing', 'paused', 'game_over'
+    score: 0,
+    lives: CONFIG.PLAYER.MAX_LIVES,
+    credits: 1,
+    waveNumber: 0,
+    comboMultiplier: 1,
+    pearlsCollected: 0,
+    bestScore: 0,
+    player: {
+      x: CONFIG.CANVAS_WIDTH / 2,
+      y: CONFIG.CANVAS_HEIGHT - 100,
+      width: CONFIG.PLAYER.WIDTH,
+      height: CONFIG.PLAYER.HEIGHT,
+      vx: 0,
+      vy: 0,
+      fireTimer: 0,
+      invulnTimer: 0,
+      blinkTimer: 0
+    },
+    enemies: [],
+    playerBullets: [],
+    enemyBullets: [],
+    pearls: [],
+    particles: [],
+    floatingTexts: [],
+    timers: {
+      waveBannerTimer: 0,
+      spawnTimer: 0,
+      waveEnemiesSpawned: 0,
+      waveTotalEnemies: 0,
+      bossActive: false
+    }
+  };
+}
 
-    this.player = {
-      x: CONFIG.WIDTH / 2,
-      y: CONFIG.HEIGHT - 80,
-      width: 48,
-      height: 32,
-      speed: CONFIG.PLAYER_SPEED,
-      invulnTime: 0,
-      shootCooldown: 0,
-    };
+export function startGame(world) {
+  world.score = 0;
+  world.lives = CONFIG.PLAYER.MAX_LIVES;
+  world.waveNumber = 0;
+  world.comboMultiplier = 1;
+  world.pearlsCollected = 0;
+  world.enemies = [];
+  world.playerBullets = [];
+  world.enemyBullets = [];
+  world.pearls = [];
+  world.particles = [];
+  world.floatingTexts = [];
+  world.player.x = CONFIG.CANVAS_WIDTH / 2;
+  world.player.y = CONFIG.CANVAS_HEIGHT - 100;
+  world.player.invulnTimer = 0;
+  startNextWave(world);
+}
 
-    this.bullets = [];
-    this.enemyBullets = [];
-    this.enemies = [];
-    this.pearls = [];
-    this.particles = [];
-    this.popups = [];
+export function startNextWave(world) {
+  world.waveNumber++;
+  world.enemies = [];
+  world.enemyBullets = [];
+  world.timers.waveEnemiesSpawned = 0;
+  world.timers.spawnTimer = 0;
+  
+  const isBossWave = (world.waveNumber % 5 === 0);
+  world.timers.bossActive = isBossWave;
+  world.timers.waveTotalEnemies = isBossWave ? 1 : (6 + world.waveNumber * 3);
+  
+  world.phase = 'wave_banner';
+  world.timers.waveBannerTimer = 2.5;
+}
 
-    this.combo = 1;
-    this.comboTimer = 0;
+export function playerFire(world, audio) {
+  if (world.phase !== 'playing') return;
+  if (world.player.fireTimer > 0) return;
+  
+  world.player.fireTimer = CONFIG.PLAYER.FIRE_COOLDOWN;
+  
+  // Create two twin bullets from Lumen's skiff cannons
+  const bxOffset = 18;
+  world.playerBullets.push({
+    x: world.player.x - bxOffset,
+    y: world.player.y - 15,
+    vx: 0,
+    vy: -CONFIG.PLAYER.BULLET_SPEED,
+    width: CONFIG.PLAYER.BULLET_WIDTH,
+    height: CONFIG.PLAYER.BULLET_HEIGHT
+  });
+  world.playerBullets.push({
+    x: world.player.x + bxOffset,
+    y: world.player.y - 15,
+    vx: 0,
+    vy: -CONFIG.PLAYER.BULLET_SPEED,
+    width: CONFIG.PLAYER.BULLET_WIDTH,
+    height: CONFIG.PLAYER.BULLET_HEIGHT
+  });
+  
+  if (audio && typeof audio.playLaser === 'function') {
+    audio.playLaser();
+  }
+}
 
-    this.spawnTimer = 0;
-    this.enemiesToSpawn = 0;
-    this.bossSpawned = false;
+export function updateWorld(world, dt, input, audio) {
+  if (world.phase === 'title' || world.phase === 'game_over') {
+    if (input.enter) {
+      startGame(world);
+    }
+    return;
   }
 
-  startWave(waveNum) {
-    this.wave = waveNum;
-    this.state = 'WAVE_INTRO';
-    this.stateTimer = 2.5;
-    this.enemies = [];
-    this.bullets = [];
-    this.enemyBullets = [];
-    this.pearls = [];
-    this.spawnTimer = 1.0;
-    this.bossSpawned = false;
+  if (world.phase === 'paused') {
+    if (input.pause) {
+      world.phase = 'playing';
+      input.pause = false;
+    }
+    return;
+  }
 
-    if (this.wave % 5 === 0) {
-      this.enemiesToSpawn = 1; // Boss Tide Lord
+  if (input.pause) {
+    world.phase = 'paused';
+    input.pause = false;
+    return;
+  }
+
+  if (world.phase === 'wave_banner') {
+    world.timers.waveBannerTimer -= dt;
+    if (world.timers.waveBannerTimer <= 0) {
+      world.phase = 'playing';
+    }
+    return;
+  }
+
+  if (world.phase === 'playing') {
+    // Player movement
+    let moveX = 0;
+    let moveY = 0;
+    if (input.left) moveX -= 1;
+    if (input.right) moveX += 1;
+    if (input.up) moveY -= 1;
+    if (input.down) moveY += 1;
+
+    // Mouse follow if mouse moved
+    if (input.mouseX !== null && input.mouseY !== null) {
+      const dx = input.mouseX - world.player.x;
+      const dy = input.mouseY - world.player.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 5) {
+        const speed = CONFIG.PLAYER.SPEED;
+        world.player.vx = (dx / dist) * Math.min(speed, dist * 10);
+        world.player.vy = (dy / dist) * Math.min(speed, dist * 10);
+      } else {
+        world.player.vx = 0;
+        world.player.vy = 0;
+      }
     } else {
-      this.enemiesToSpawn = 6 + this.wave * 3;
-    }
-    AudioFX.playWaveHorn();
-  }
-
-  restart(seed = 1) {
-    this.rng = new SeededRandom(seed);
-    this.score = 0;
-    this.lives = CONFIG.MAX_LIVES;
-    this.wavesCleared = 0;
-    this.combo = 1;
-    this.comboTimer = 0;
-    this.player.x = CONFIG.WIDTH / 2;
-    this.player.y = CONFIG.HEIGHT - 80;
-    this.player.invulnTime = 0;
-    this.startWave(1);
-  }
-
-  update(dt, input) {
-    if (this.player.invulnTime > 0) {
-      this.player.invulnTime -= dt;
+      if (moveX !== 0 && moveY !== 0) {
+        moveX *= 0.7071;
+        moveY *= 0.7071;
+      }
+      world.player.vx = moveX * CONFIG.PLAYER.SPEED;
+      world.player.vy = moveY * CONFIG.PLAYER.SPEED;
     }
 
-    if (this.comboTimer > 0) {
-      this.comboTimer -= dt;
-      if (this.comboTimer <= 0) {
-        this.combo = 1;
+    world.player.x += world.player.vx * dt;
+    world.player.y += world.player.vy * dt;
+
+    // Clamp player within bounds (play area above bottom HUD)
+    const margin = 30;
+    world.player.x = Math.max(margin, Math.min(CONFIG.CANVAS_WIDTH - margin, world.player.x));
+    world.player.y = Math.max(80, Math.min(CONFIG.CANVAS_HEIGHT - 80, world.player.y));
+
+    // Fire timer
+    if (world.player.fireTimer > 0) {
+      world.player.fireTimer -= dt;
+    }
+
+    if (input.shoot) {
+      playerFire(world, audio);
+    }
+
+    // Invulnerability timer
+    if (world.player.invulnTimer > 0) {
+      world.player.invulnTimer -= dt;
+      world.player.blinkTimer += dt * 20;
+    } else {
+      world.player.blinkTimer = 0;
+    }
+
+    // Spawning enemies
+    spawnEnemies(world, dt);
+
+    // Update player bullets
+    for (let i = world.playerBullets.length - 1; i >= 0; i--) {
+      const b = world.playerBullets[i];
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      if (b.y < -20) {
+        world.playerBullets.splice(i, 1);
       }
     }
 
-    // Particles & popups update
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const p = this.particles[i];
-      p.x += p.vx * dt * 60;
-      p.y += p.vy * dt * 60;
-      p.life -= dt;
-      if (p.life <= 0) this.particles.splice(i, 1);
+    // Update enemy bullets
+    for (let i = world.enemyBullets.length - 1; i >= 0; i--) {
+      const b = world.enemyBullets[i];
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      if (b.y > CONFIG.CANVAS_HEIGHT + 50 || b.x < -50 || b.x > CONFIG.CANVAS_WIDTH + 50) {
+        world.enemyBullets.splice(i, 1);
+      }
     }
 
-    for (let i = this.popups.length - 1; i >= 0; i--) {
-      const pop = this.popups[i];
-      pop.y -= 20 * dt;
-      pop.life -= dt;
-      if (pop.life <= 0) this.popups.splice(i, 1);
-    }
+    // Update enemies
+    for (let i = world.enemies.length - 1; i >= 0; i--) {
+      const e = world.enemies[i];
+      e.patternTimer += dt;
 
-    if (this.state === 'TITLE') {
-      if (input.consumeEnter() || input.consumeClick()) {
-        this.restart(Math.floor(Math.random() * 100000));
-      }
-      return;
-    }
-
-    if (this.state === 'GAMEOVER') {
-      if (input.consumeEnter() || input.consumeClick()) {
-        this.restart(Math.floor(Math.random() * 100000));
-      }
-      return;
-    }
-
-    if (this.state === 'WAVE_INTRO') {
-      this.stateTimer -= dt;
-      if (this.stateTimer <= 0) {
-        this.state = 'PLAYING';
-      }
-      return;
-    }
-
-    if (this.state === 'PLAYING') {
-      // Player movement
-      let dx = 0;
-      let dy = 0;
-      if (input.keys['KeyA'] || input.keys['ArrowLeft']) dx -= 1;
-      if (input.keys['KeyD'] || input.keys['ArrowRight']) dx += 1;
-      if (input.keys['KeyW'] || input.keys['ArrowUp']) dy -= 1;
-      if (input.keys['KeyS'] || input.keys['ArrowDown']) dy += 1;
-
-      if (dx !== 0 && dy !== 0) {
-        dx *= 0.7071;
-        dy *= 0.7071;
-      }
-
-      this.player.x += dx * this.player.speed;
-      this.player.y += dy * this.player.speed;
-
-      // Mouse follow support
-      if (input.mouse.down) {
-        const mdx = input.mouse.x - this.player.x;
-        const mdy = input.mouse.y - this.player.y;
-        const dist = Math.hypot(mdx, mdy);
-        if (dist > 2) {
-          const spd = Math.min(this.player.speed, dist);
-          this.player.x += (mdx / dist) * spd;
-          this.player.y += (mdy / dist) * spd;
-        }
-      }
-
-      // Clamp player position
-      this.player.x = Math.max(40, Math.min(CONFIG.WIDTH - 40, this.player.x));
-      this.player.y = Math.max(100, Math.min(CONFIG.HEIGHT - 40, this.player.y));
-
-      // Shooting
-      if (this.player.shootCooldown > 0) {
-        this.player.shootCooldown -= dt;
-      }
-
-      if ((input.keys['Space'] || input.keys['KeyZ'] || input.mouse.down || input.consumeClick()) && this.player.shootCooldown <= 0) {
-        this.bullets.push({
-          x: this.player.x,
-          y: this.player.y - 16,
-          vx: 0,
-          vy: -CONFIG.BULLET_SPEED,
-          radius: 4
-        });
-        AudioFX.playShoot();
-        this.player.shootCooldown = 0.12;
-      }
-
-      // Spawning enemies
-      if (this.enemiesToSpawn > 0) {
-        this.spawnTimer -= dt;
-        if (this.spawnTimer <= 0) {
-          this.spawnEnemy();
-          this.enemiesToSpawn--;
-          this.spawnTimer = Math.max(0.4, 1.5 - this.wave * 0.1);
-        }
-      } else if (this.enemies.length === 0 && this.state === 'PLAYING') {
-        // Wave cleared
-        this.wavesCleared++;
-        if (this.score > this.highScore) this.highScore = this.score;
-        this.startWave(this.wave + 1);
-        return;
-      }
-
-      // Update bullets
-      for (let i = this.bullets.length - 1; i >= 0; i--) {
-        const b = this.bullets[i];
-        b.x += b.vx;
-        b.y += b.vy;
-        if (b.y < -20 || b.x < -20 || b.x > CONFIG.WIDTH + 20) {
-          this.bullets.splice(i, 1);
-        }
-      }
-
-      // Update enemy bullets
-      for (let i = this.enemyBullets.length - 1; i >= 0; i--) {
-        const eb = this.enemyBullets[i];
-        eb.x += eb.vx * dt * 60;
-        eb.y += eb.vy * dt * 60;
-        if (eb.y > CONFIG.HEIGHT + 50 || eb.x < -50 || eb.x > CONFIG.WIDTH + 50) {
-          this.enemyBullets.splice(i, 1);
-          continue;
-        }
-
-        // Check player collision
-        const dist = Math.hypot(eb.x - this.player.x, eb.y - this.player.y);
-        if (dist < CONFIG.NEAR_MISS_DIST && dist > 18) {
-          // Near miss
-          if (!eb.nearMissed) {
-            eb.nearMissed = true;
-            const points = CONFIG.NEAR_MISS_SCORE * this.combo;
-            this.score += points;
-            this.popups.push({ x: this.player.x, y: this.player.y - 30, text: `+${points} NEAR MISS`, life: 1.0 });
-            AudioFX.playNearMiss();
-          }
-        }
-
-        if (dist < 20 && this.player.invulnTime <= 0) {
-          this.playerHit();
-          this.enemyBullets.splice(i, 1);
-        }
-      }
-
-      // Update enemies
-      for (let i = this.enemies.length - 1; i >= 0; i--) {
-        const e = this.enemies[i];
-        e.update(dt, this);
-
-        // Check near-miss with player bullets or player body
-        const pDist = Math.hypot(e.x - this.player.x, e.y - this.player.y);
-        if (pDist < CONFIG.NEAR_MISS_DIST && pDist > 25 && !e.nearMissed) {
-          e.nearMissed = true;
-          const points = CONFIG.NEAR_MISS_SCORE * this.combo;
-          this.score += points;
-          this.popups.push({ x: this.player.x, y: this.player.y - 30, text: `+${points} NEAR MISS`, life: 1.0 });
-          AudioFX.playNearMiss();
-        }
-
-        if (pDist < 26 && this.player.invulnTime <= 0) {
-          this.playerHit();
-        }
-
-        // Check bullet collisions
-        for (let j = this.bullets.length - 1; j >= 0; j--) {
-          const b = this.bullets[j];
-          const hitDist = Math.hypot(e.x - b.x, e.y - b.y);
-          if (hitDist < e.radius + b.radius) {
-            this.bullets.splice(j, 1);
-            e.hp--;
-            if (e.hp <= 0) {
-              this.destroyEnemy(i);
-            }
-            break;
-          }
-        }
-      }
-
-      // Update pearls
-      for (let i = this.pearls.length - 1; i >= 0; i--) {
-        const pr = this.pearls[i];
-        const pdist = Math.hypot(pr.x - this.player.x, pr.y - this.player.y);
-        // Magnetize towards player if close
-        if (pdist < 180) {
-          const angle = Math.atan2(this.player.y - pr.y, this.player.x - pr.x);
-          pr.x += Math.cos(angle) * 8;
-          pr.y += Math.sin(angle) * 8;
+      if (e.type === 'mine-jelly') {
+        e.y += e.speed * dt;
+        e.x += Math.sin(e.patternTimer * 3) * 60 * dt;
+      } else if (e.type === 'dart-fish') {
+        e.y += e.speed * 0.9 * dt;
+        e.x += e.vx * dt;
+        if (e.x < 50 || e.x > CONFIG.CANVAS_WIDTH - 50) e.vx *= -1;
+      } else if (e.type === 'spinner-crab') {
+        e.y += e.speed * 0.6 * dt;
+        e.x += Math.cos(e.patternTimer * 6) * 140 * dt;
+      } else if (e.type === 'tide-lord') {
+        // Boss movement and attack
+        if (e.y < 120) {
+          e.y += e.speed * dt;
         } else {
-          pr.y += 1.5;
+          e.x += Math.sin(e.patternTimer * 1.5) * 180 * dt;
         }
+        e.shootTimer -= dt;
+        if (e.shootTimer <= 0) {
+          e.shootTimer = 1.2;
+          // Fire spread bullets
+          for (let a = -2; a <= 2; a++) {
+            const angle = Math.PI / 2 + a * 0.35;
+            const bSpeed = 220;
+            world.enemyBullets.push({
+              x: e.x,
+              y: e.y + 40,
+              vx: Math.cos(angle) * bSpeed,
+              vy: Math.sin(angle) * bSpeed,
+              width: 8,
+              height: 14
+            });
+          }
+          if (audio && typeof audio.playBossShoot === 'function') {
+            audio.playBossShoot();
+          }
+        }
+      }
 
-        if (pdist < 25) {
-          // Collected pearl
-          this.pearls.splice(i, 1);
-          this.combo = Math.min(8, this.combo + 1);
-          this.comboTimer = 6.0;
-          const pts = 100 * this.combo;
-          this.score += pts;
-          this.popups.push({ x: pr.x, y: pr.y, text: `x${this.combo} PEARL! +${pts}`, life: 0.8 });
-          AudioFX.playPearl();
-        } else if (pr.y > CONFIG.HEIGHT + 20) {
-          this.pearls.splice(i, 1);
+      // Remove out of bounds enemies (except boss)
+      if (e.y > CONFIG.CANVAS_HEIGHT + 60 && e.type !== 'tide-lord') {
+        world.enemies.splice(i, 1);
+      }
+    }
+
+    // Update pearls (drifting down towards player)
+    for (let i = world.pearls.length - 1; i >= 0; i--) {
+      const p = world.pearls[i];
+      p.y += CONFIG.PEARL.SPEED * dt;
+      // If pearl hits bottom without being collected, decay combo
+      if (p.y > CONFIG.CANVAS_HEIGHT + 20) {
+        world.pearls.splice(i, 1);
+        if (world.comboMultiplier > 1) {
+          world.comboMultiplier--;
+          addFloatingText(world, CONFIG.CANVAS_WIDTH / 2, CONFIG.CANVAS_HEIGHT - 120, 'COMBO DOWN', CONFIG.COLORS.NEON_MAGENTA);
         }
       }
     }
-  }
 
-  spawnEnemy() {
-    if (this.wave % 5 === 0 && !this.bossSpawned) {
-      this.bossSpawned = true;
-      this.enemies.push(new TideLord(CONFIG.WIDTH / 2, -60, this.wave));
-      return;
+    // Update particles
+    for (let i = world.particles.length - 1; i >= 0; i--) {
+      const pt = world.particles[i];
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.life -= dt;
+      if (pt.life <= 0) {
+        world.particles.splice(i, 1);
+      }
     }
 
-    const typeRand = this.rng.next();
-    const x = this.rng.range(100, CONFIG.WIDTH - 100);
-    const y = -40;
+    // Update floating texts
+    for (let i = world.floatingTexts.length - 1; i >= 0; i--) {
+      const ft = world.floatingTexts[i];
+      ft.y += ft.vy * dt;
+      ft.life -= dt;
+      if (ft.life <= 0) {
+        world.floatingTexts.splice(i, 1);
+      }
+    }
 
-    if (typeRand < 0.5) {
-      this.enemies.push(new MineJelly(x, y, this.wave));
-    } else if (typeRand < 0.8) {
-      this.enemies.push(new DartFish(x, y, this.wave));
+    // Check collisions and near-misses
+    checkCollisions(world, audio);
+
+    // Check wave completion
+    if (world.timers.waveEnemiesSpawned >= world.timers.waveTotalEnemies && world.enemies.length === 0) {
+      if (audio && typeof audio.playWaveClear === 'function') {
+        audio.playWaveClear();
+      }
+      startNextWave(world);
+    }
+  }
+}
+
+function spawnEnemies(world, dt) {
+  if (world.timers.waveEnemiesSpawned >= world.timers.waveTotalEnemies) return;
+
+  world.timers.spawnTimer -= dt;
+  if (world.timers.spawnTimer <= 0) {
+    world.timers.spawnTimer = Math.max(0.4, 1.4 - world.waveNumber * 0.08);
+    world.timers.waveEnemiesSpawned++;
+
+    if (world.timers.bossActive && world.waveNumber % 5 === 0 && world.enemies.filter(e => e.type === 'tide-lord').length === 0) {
+      // Spawn Tide Lord boss
+      world.enemies.push({
+        id: Math.random(),
+        type: 'tide-lord',
+        x: CONFIG.CANVAS_WIDTH / 2,
+        y: -100,
+        vx: 0,
+        vy: 0,
+        width: CONFIG.ENEMIES.TIDE_LORD.WIDTH,
+        height: CONFIG.ENEMIES.TIDE_LORD.HEIGHT,
+        health: CONFIG.ENEMIES.TIDE_LORD.HEALTH,
+        maxHealth: CONFIG.ENEMIES.TIDE_LORD.HEALTH,
+        speed: CONFIG.ENEMIES.TIDE_LORD.SPEED,
+        shootTimer: 1.0,
+        patternTimer: 0
+      });
     } else {
-      this.enemies.push(new SpinnerCrab(x, y, this.wave));
-    }
-  }
-
-  destroyEnemy(index) {
-    const e = this.enemies[index];
-    this.enemies.splice(index, 1);
-    AudioFX.playExplosion();
-
-    const killPoints = (e.maxHp * 200) * this.combo;
-    this.score += killPoints;
-    this.popups.push({ x: e.x, y: e.y, text: `+${killPoints}`, life: 0.8 });
-
-    // Drop pearl
-    this.pearls.push({ x: e.x, y: e.y });
-
-    // Spawn explosion particles
-    for (let k = 0; k < 12; k++) {
-      const angle = this.rng.range(0, Math.PI * 2);
-      const speed = this.rng.range(2, 6);
-      this.particles.push({
-        x: e.x,
-        y: e.y,
-        vx: Math.cos(angle) * speed,
-        vy: Math.sin(angle) * speed,
-        life: 0.4,
-        color: e.color || CONFIG.COLORS.CYAN
+      // Pick enemy type based on wave mix
+      const types = ['mine-jelly', 'mine-jelly', 'dart-fish'];
+      if (world.waveNumber >= 2) types.push('dart-fish', 'spinner-crab');
+      if (world.waveNumber >= 3) types.push('spinner-crab', 'spinner-crab');
+      
+      const typeKey = randomChoice(world.rng, types);
+      const cfg = Object.values(CONFIG.ENEMIES).find(e => e.TYPE === typeKey);
+      
+      const spawnX = randomInt(world.rng, 80, CONFIG.CANVAS_WIDTH - 80);
+      world.enemies.push({
+        id: Math.random(),
+        type: cfg.TYPE,
+        x: spawnX,
+        y: -50,
+        vx: (randomInt(world.rng, 0, 1) === 0 ? 1 : -1) * 120,
+        vy: 0,
+        width: cfg.WIDTH,
+        height: cfg.HEIGHT,
+        health: cfg.HEALTH,
+        maxHealth: cfg.HEALTH,
+        speed: cfg.SPEED + world.waveNumber * 8,
+        patternTimer: 0
       });
     }
   }
-
-  playerHit() {
-    this.lives--;
-    this.player.invulnTime = CONFIG.INVULN_TIME;
-    AudioFX.playExplosion();
-    this.combo = 1;
-    this.popups.push({ x: this.player.x, y: this.player.y - 40, text: 'HIT! -1 LIFE', life: 1.2 });
-
-    if (this.lives <= 0) {
-      this.state = 'GAMEOVER';
-      if (this.score > this.highScore) this.highScore = this.score;
-      AudioFX.playGameOver();
-    }
-  }
 }
 
-class MineJelly {
-  constructor(x, y, wave) {
-    this.x = x;
-    this.y = y;
-    this.vx = 0;
-    this.vy = 1.5 + wave * 0.1;
-    this.radius = 22;
-    this.hp = 1;
-    this.maxHp = 1;
-    this.color = CONFIG.COLORS.CYAN;
-    this.nearMissed = false;
-  }
-  update(dt, world) {
-    this.y += this.vy * dt * 60;
-    if (this.y > CONFIG.HEIGHT + 50) {
-      this.y = -50;
-    }
-  }
-}
+function checkCollisions(world, audio) {
+  const p = world.player;
 
-class DartFish {
-  constructor(x, y, wave) {
-    this.x = x;
-    this.y = y;
-    this.vx = (Math.random() < 0.5 ? 1 : -1) * (2.0 + wave * 0.15);
-    this.vy = 3.0 + wave * 0.2;
-    this.radius = 16;
-    this.hp = 1;
-    this.maxHp = 1;
-    this.color = CONFIG.COLORS.MAGENTA;
-    this.nearMissed = false;
-  }
-  update(dt, world) {
-    this.x += this.vx * dt * 60;
-    this.y += this.vy * dt * 60;
-    if (this.x < 40 || this.x > CONFIG.WIDTH - 40) this.vx *= -1;
-    if (this.y > CONFIG.HEIGHT + 50) this.y = -50;
-  }
-}
+  // 1. Player bullets vs Enemies
+  for (let bi = world.playerBullets.length - 1; bi >= 0; bi--) {
+    const bul = world.playerBullets[bi];
+    let bulletHit = false;
 
-class SpinnerCrab {
-  constructor(x, y, wave) {
-    this.x = x;
-    this.y = y;
-    this.vx = 0;
-    this.vy = 2.0 + wave * 0.1;
-    this.radius = 26;
-    this.hp = 2;
-    this.maxHp = 2;
-    this.color = CONFIG.COLORS.LIME;
-    this.angle = 0;
-    this.nearMissed = false;
-  }
-  update(dt, world) {
-    this.angle += dt * 4;
-    this.x += Math.sin(this.angle) * 3;
-    this.y += this.vy * dt * 60;
-    if (this.y > CONFIG.HEIGHT + 50) this.y = -50;
-  }
-}
+    for (let ei = world.enemies.length - 1; ei >= 0; ei--) {
+      const en = world.enemies[ei];
+      const hitDist = Math.hypot(bul.x - en.x, bul.y - en.y);
+      if (hitDist < (en.width / 2 + 15)) {
+        bulletHit = true;
+        en.health--;
 
-class TideLord {
-  constructor(x, y, wave) {
-    this.x = x;
-    this.y = y;
-    this.targetY = 150;
-    this.vx = 2.5;
-    this.radius = 48;
-    this.hp = 15 + wave * 5;
-    this.maxHp = this.hp;
-    this.color = CONFIG.COLORS.GOLD;
-    this.shootTimer = 0;
-    this.nearMissed = false;
-  }
-  update(dt, world) {
-    if (this.y < this.targetY) {
-      this.y += 1.5 * dt * 60;
-    } else {
-      this.x += this.vx * dt * 60;
-      if (this.x < 100 || this.x > CONFIG.WIDTH - 100) this.vx *= -1;
+        // Hit spark particles
+        createParticles(world, bul.x, bul.y, CONFIG.COLORS.NEON_CYAN, 5);
+
+        if (en.health <= 0) {
+          // Enemy destroyed!
+          const cfgScore = Object.values(CONFIG.ENEMIES).find(e => e.TYPE === en.type).SCORE;
+          const points = cfgScore * world.comboMultiplier;
+          world.score += points;
+
+          addFloatingText(world, en.x, en.y, `+${points}`, CONFIG.COLORS.NEON_GOLD);
+          createParticles(world, en.x, en.y, CONFIG.COLORS.NEON_MAGENTA, 20);
+
+          if (audio && typeof audio.playExplosion === 'function') {
+            audio.playExplosion();
+          }
+
+          // Drop pearl chance
+          const pearlChance = Object.values(CONFIG.ENEMIES).find(e => e.TYPE === en.type).PEARL_CHANCE;
+          if (randomChance(world.rng, Math.min(1.0, pearlChance))) {
+            world.pearls.push({
+              x: en.x,
+              y: en.y,
+              value: CONFIG.PEARL.VALUE
+            });
+          }
+
+          world.enemies.splice(ei, 1);
+        } else {
+          if (audio && typeof audio.playHit === 'function') {
+            audio.playHit();
+          }
+        }
+        break;
+      }
     }
 
-    this.shootTimer -= dt;
-    if (this.shootTimer <= 0) {
-      this.shootTimer = 1.2;
-      for (let i = -2; i <= 2; i++) {
-        const angle = Math.PI / 2 + i * 0.25;
-        world.enemyBullets.push({
-          x: this.x,
-          y: this.y + 30,
-          vx: Math.cos(angle) * 4,
-          vy: Math.sin(angle) * 4,
-          nearMissed: false
-        });
+    if (bulletHit) {
+      world.playerBullets.splice(bi, 1);
+    }
+  }
+
+  // 2. Player collection of Pearls
+  for (let pi = world.pearls.length - 1; pi >= 0; pi--) {
+    const pr = world.pearls[pi];
+    const dist = Math.hypot(p.x - pr.x, p.y - pr.y);
+    if (dist < p.width / 2 + CONFIG.PEARL.RADIUS + 10) {
+      world.pearls.splice(pi, 1);
+      world.pearlsCollected++;
+      world.score += pr.value * world.comboMultiplier;
+
+      if (world.comboMultiplier < CONFIG.COMBO.MAX_MULTIPLIER) {
+        world.comboMultiplier++;
+      }
+
+      addFloatingText(world, pr.x, pr.y, `PEARL x${world.comboMultiplier}`, CONFIG.COLORS.NEON_GREEN);
+      createParticles(world, pr.x, pr.y, CONFIG.COLORS.NEON_GREEN, 10);
+
+      if (audio && typeof audio.playPearl === 'function') {
+        audio.playPearl();
       }
     }
   }
+
+  // 3. Near-miss detection & Player hit by enemies / enemy bullets
+  // Near miss check against active enemies and enemy bullets
+  if (p.invulnTimer <= 0) {
+    // Check enemy body collisions and near miss
+    for (const en of world.enemies) {
+      const dist = Math.hypot(p.x - en.x, p.y - en.y);
+      const collisionDist = (p.width / 2 + en.width / 2) * 0.75;
+      const nearDist = collisionDist + CONFIG.NEAR_MISS.DISTANCE;
+
+      if (dist < collisionDist) {
+        triggerPlayerHit(world, audio);
+        break;
+      } else if (dist < nearDist && !en.nearMissed) {
+        en.nearMissed = true;
+        triggerNearMiss(world, en.x, en.y, audio);
+      }
+    }
+
+    // Check enemy bullet collisions and near miss
+    for (let bi = world.enemyBullets.length - 1; bi >= 0; bi--) {
+      const eb = world.enemyBullets[bi];
+      const dist = Math.hypot(p.x - eb.x, p.y - eb.y);
+      const collisionDist = p.width / 2 + 6;
+      const nearDist = collisionDist + CONFIG.NEAR_MISS.DISTANCE;
+
+      if (dist < collisionDist) {
+        world.enemyBullets.splice(bi, 1);
+        triggerPlayerHit(world, audio);
+        break;
+      } else if (dist < nearDist && !eb.nearMissed) {
+        eb.nearMissed = true;
+        world.enemyBullets.splice(bi, 1);
+        triggerNearMiss(world, eb.x, eb.y, audio);
+      }
+    }
+  }
+}
+
+function triggerNearMiss(world, x, y, audio) {
+  const bonus = CONFIG.NEAR_MISS.BONUS * world.comboMultiplier;
+  world.score += bonus;
+  addFloatingText(world, x, y, `NEAR MISS +${bonus}`, CONFIG.COLORS.NEON_CYAN);
+  createParticles(world, x, y, CONFIG.COLORS.NEON_CYAN, 8);
+  if (audio && typeof audio.playNearMiss === 'function') {
+    audio.playNearMiss();
+  }
+}
+
+function triggerPlayerHit(world, audio) {
+  world.lives--;
+  world.player.invulnTimer = CONFIG.PLAYER.INVULN_DURATION;
+  createParticles(world, world.player.x, world.player.y, CONFIG.COLORS.NEON_MAGENTA, 30);
+  addFloatingText(world, world.player.x, world.player.y, 'HIT!', CONFIG.COLORS.NEON_MAGENTA);
+
+  if (audio && typeof audio.playPlayerHit === 'function') {
+    audio.playPlayerHit();
+  }
+
+  if (world.lives <= 0) {
+    world.phase = 'game_over';
+    if (world.score > world.bestScore) {
+      world.bestScore = world.score;
+    }
+    if (audio && typeof audio.playGameOver === 'function') {
+      audio.playGameOver();
+    }
+  }
+}
+
+function createParticles(world, x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = randomInt(world.rng, 40, 220);
+    world.particles.push({
+      x,
+      y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      color,
+      size: randomInt(world.rng, 2, 5),
+      life: 0.6 + Math.random() * 0.4,
+      maxLife: 1.0
+    });
+  }
+}
+
+function addFloatingText(world, x, y, text, color) {
+  world.floatingTexts.push({
+    x,
+    y,
+    text,
+    color,
+    life: 1.0,
+    maxLife: 1.0,
+    vy: -40
+  });
 }
